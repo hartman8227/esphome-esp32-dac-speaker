@@ -16,6 +16,11 @@ Made for a bedside clock on the E32R28T. Builds with ESPHome 2026.10.2 (ESP-IDF
 
 ## Versions
 
+- **1.0.3:** only whole DMA buffers are written, 6 of them instead of 4. Fixes
+  "DAC output stalled" at the end of every sound in 1.0.2 (triggered by rtttl's
+  final 2-sample write), and the stop reason it logged ("finished" instead of
+  "stalled").
+
 - **1.0.2:** output at 40 kHz or more (16 kHz audio upsampled 3x to 48 kHz): about
   4-5 dB less audible grain than 1.0.1 (simulated, A-weighted, behind the E32R28T's
   3.4 kHz filter; second-order noise shaping was tried and gained nothing). New
@@ -31,7 +36,7 @@ Made for a bedside clock on the E32R28T. Builds with ESPHome 2026.10.2 (ESP-IDF
 
 ```yaml
 external_components:
-  - source: github://hartman8227/esphome-esp32-dac-speaker@v1.0.2
+  - source: github://hartman8227/esphome-esp32-dac-speaker@v1.0.3
 
 speaker:
   - platform: esp32_builtin_dac
@@ -70,9 +75,10 @@ Options:
   high frequencies, where a board's output filter removes it. Quiet sounds stay
   cleaner than with plain rounding on 256 levels, but 8 bits remain audibly grainy at
   low volume.
-- The DMA queue is kept short (21 ms at 48 kHz) so the amplifier can switch off
-  soon after a sound ends, and always full, because the driver waits in a busy loop
-  without a timeout when it runs dry.
+- The DMA queue is kept short (32 ms at 48 kHz) so the amplifier can switch off
+  soon after a sound ends. It is always kept full, and the driver is only ever handed
+  whole DMA buffers: a very short buffer can run out before the next is linked, and
+  the driver then does not restart the DMA.
 
 Limits: 8-bit audio. On boards with a low-pass filter in front of the amplifier
 (about 4 kHz on the E32R28T), music sounds like a small AM radio; speech, chimes

@@ -9,6 +9,7 @@
 #include <esp_timer.h>
 
 #include <algorithm>
+#include <cstring>
 #include <cmath>
 
 #include "esphome/core/hal.h"
@@ -21,13 +22,16 @@ static const char *const TAG = "esp32_builtin_dac";
 static constexpr uint32_t TASK_STACK_SIZE = 4096;
 static constexpr UBaseType_t TASK_PRIORITY = 19;  // same as the i2s_audio speaker task
 static constexpr size_t CHUNK_FRAMES = 256;       // frames converted per DAC write (16 ms at 16 kHz)
-// DMA queue: 4 x 512 bytes = 1024 samples (the ESP32 puts each 8-bit sample in a 16-bit slot), 21 ms at
+// DMA queue: 6 x 512 bytes = 1536 samples (the ESP32 puts each 8-bit sample in a 16-bit slot), 32 ms at
 // 48 kHz. Kept short because whatever is queued still has to play out before the amplifier may switch off.
-// The task keeps it full at all times: when the driver finds it empty it waits for the DMA in a busy loop
-// with no timeout.
-static constexpr size_t DMA_DESC_NUM = 4;
+// The task keeps it full at all times, and only ever hands the driver whole blocks of BLOCK_SAMPLES: a very
+// short DMA buffer can run out before the next is linked, and the driver then does not restart the DMA
+// (seen on an E32R28T as "DAC output stalled" after rtttl's final 2-sample write). Espressif's driver notes
+// also ask for more than 5 descriptors for this reason.
+static constexpr size_t DMA_DESC_NUM = 6;
 static constexpr size_t DMA_BUF_SIZE = 512;
-static constexpr uint32_t DMA_QUEUE_SAMPLES = DMA_DESC_NUM * DMA_BUF_SIZE / 2;
+static constexpr size_t BLOCK_SAMPLES = DMA_BUF_SIZE / 2;  // one full DMA buffer
+static constexpr uint32_t DMA_QUEUE_SAMPLES = DMA_DESC_NUM * BLOCK_SAMPLES;
 static constexpr int WRITE_TIMEOUT_MS = 200;      // a DAC write that takes longer than this means the DMA stalled
 static constexpr uint8_t DAC_MID = 128;           // DAC code for silence (half supply)
 // Output rate: upsample by the smallest whole factor that reaches this. The default clock cannot go
@@ -200,7 +204,9 @@ void Esp32BuiltinDacSpeaker::run_task_() {
       ring_buffer::RingBuffer::create(info.ms_to_bytes(this->buffer_duration_ms_),
                                       ring_buffer::RingBuffer::MemoryPreference::INTERNAL_FIRST);
   int16_t *in = new (std::nothrow) int16_t[CHUNK_FRAMES * channels];
-  uint8_t *out = new (std::nothrow) uint8_t[CHUNK_FRAMES * factor];
+  // output staging: one chunk of converted samples plus a partial block carried over
+  const size_t out_cap = CHUNK_FRAMES * factor + BLOCK_SAMPLES;
+  uint8_t *out = new (std::nothrow) uint8_t[out_cap];
   if (rb == nullptr || in == nullptr || out == nullptr) {
     ESP_LOGE(TAG, "Not enough memory for the audio buffers");
     delete[] in;
@@ -239,8 +245,13 @@ void Esp32BuiltinDacSpeaker::run_task_() {
            this->use_apll_ ? "audio PLL" : "default");
 
   bool stalled = false;
-  // Every write has a timeout: if the DMA stops taking data, give up instead of hanging
-  auto write_out = [&](size_t n) -> bool {
+  size_t fill = 0;  // samples staged in out[] and not yet written
+  // Write the whole blocks staged in out[]; a partial block stays for the next call. Every write has a
+  // timeout: if the DMA stops taking data, give up instead of hanging.
+  auto flush_blocks = [&]() -> bool {
+    const size_t n = fill - fill % BLOCK_SAMPLES;
+    if (n == 0)
+      return true;
     size_t loaded = 0;
     const esp_err_t e = dac_continuous_write(dac, out, n, &loaded, WRITE_TIMEOUT_MS);
     if (e != ESP_OK) {
@@ -249,17 +260,26 @@ void Esp32BuiltinDacSpeaker::run_task_() {
       stalled = true;
       return false;
     }
+    std::memmove(out, out + n, fill - n);
+    fill -= n;
     return true;
   };
+  // Complete the partial block (if any) with silence, or add one block of silence, and write it
+  auto pad_block = [&]() -> bool {
+    const size_t pad = (fill % BLOCK_SAMPLES == 0) ? BLOCK_SAMPLES : BLOCK_SAMPLES - fill % BLOCK_SAMPLES;
+    std::fill(out + fill, out + fill + pad, DAC_MID);
+    fill += pad;
+    return flush_blocks();
+  };
   auto write_silence = [&](uint32_t ms) -> bool {
-    std::fill(out, out + CHUNK_FRAMES * factor, DAC_MID);
     uint32_t samples = out_rate * ms / 1000;
-    while (samples > 0) {
-      const size_t n = std::min<size_t>(samples, CHUNK_FRAMES * factor);
-      if (!write_out(n))
+    do {
+      const size_t before = fill;
+      if (!pad_block())
         return false;
-      samples -= n;
-    }
+      const size_t added = BLOCK_SAMPLES - (before % BLOCK_SAMPLES);
+      samples = samples > added ? samples - added : 0;
+    } while (samples > 0);
     return true;
   };
 
@@ -303,14 +323,13 @@ void Esp32BuiltinDacSpeaker::run_task_() {
           why = "idle";
           break;
         }
-        // nothing to play yet: a short stretch of silence keeps the DMA busy
-        std::fill(out, out + CHUNK_FRAMES * factor, DAC_MID);
-        if (!write_out(CHUNK_FRAMES / 4 * factor))
+        // nothing to play yet: one block of silence (5 ms at 48 kHz) keeps the DMA busy
+        if (!pad_block())
           break;
         continue;
       }
       const int32_t g = this->gain_q15_.load();
-      size_t o = 0;
+      size_t o = fill;
       for (size_t i = 0; i < frames; i++) {
         const int32_t s = (channels == 2) ? ((int32_t) in[2 * i] + in[2 * i + 1]) / 2 : in[i];
         const int32_t cur = (s * g) >> 15;
@@ -325,14 +344,13 @@ void Esp32BuiltinDacSpeaker::run_task_() {
         }
         prev = cur;
       }
-      if (!write_out(o))
+      fill = o;
+      if (!flush_blocks())
         break;
       this->audio_output_callback_(frames, esp_timer_get_time());
       last_audio = millis();
     }
   }
-  if (stalled)
-    why = "stalled";
   this->ring_buffer_.reset();
 
   // Let the queued audio play out (a write returns once its data is queued, not played),
@@ -349,6 +367,8 @@ void Esp32BuiltinDacSpeaker::run_task_() {
   rb.reset();
   delete[] in;
   delete[] out;
+  if (stalled)
+    why = "stalled";  // also when it stalled while playing out the end
   ESP_LOGD(TAG, "DAC off (%s)", why);
 
   uint8_t cmd = this->command_.load();
