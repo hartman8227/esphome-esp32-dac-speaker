@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 hartman8227 (https://github.com/hartman8227/esphome-esp32-dac-speaker)
+
 """Speaker platform for the original ESP32's built-in 8-bit DAC (GPIO25 / GPIO26).
 
 ESPHome's i2s_audio speaker no longer supports the built-in DAC. This platform

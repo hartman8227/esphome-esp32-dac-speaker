@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 hartman8227 (https://github.com/hartman8227/esphome-esp32-dac-speaker)
+
 #pragma once
 
 #ifdef USE_ESP32

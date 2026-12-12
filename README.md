@@ -66,3 +66,10 @@ Only the original ESP32, with the ESP-IDF framework. Of the ESP32 family only th
 ESP32 and the ESP32-S2 have a built-in DAC; the S2 (DAC on GPIO17 / GPIO18) is not
 handled, and the S3, C3, C6, H2 and P4 have none. The build stops with a clear
 message on any other chip.
+
+## Licence
+
+GPL-3.0-or-later (see `LICENSE`). You may use, copy, modify and share this
+component, including in commercial products. If you distribute it, or firmware or
+devices built with it, modified or not, you must make the corresponding source code
+available under the same licence. ESPHome's own C++ is GPL-3.0 as well.
