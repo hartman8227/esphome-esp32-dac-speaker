@@ -21,8 +21,8 @@ static const char *const TAG = "esp32_builtin_dac";
 static constexpr uint32_t TASK_STACK_SIZE = 4096;
 static constexpr UBaseType_t TASK_PRIORITY = 19;  // same as the i2s_audio speaker task
 static constexpr size_t CHUNK_FRAMES = 256;       // frames converted per DAC write (16 ms at 16 kHz)
-// DMA queue: 4 x 512 bytes = 1024 samples (the ESP32 puts each 8-bit sample in a 16-bit slot), 32 ms at
-// 32 kHz. Kept short because whatever is queued still has to play out before the amplifier may switch off.
+// DMA queue: 4 x 512 bytes = 1024 samples (the ESP32 puts each 8-bit sample in a 16-bit slot), 21 ms at
+// 48 kHz. Kept short because whatever is queued still has to play out before the amplifier may switch off.
 // The task keeps it full at all times: when the driver finds it empty it waits for the DMA in a busy loop
 // with no timeout.
 static constexpr size_t DMA_DESC_NUM = 4;
@@ -30,8 +30,10 @@ static constexpr size_t DMA_BUF_SIZE = 512;
 static constexpr uint32_t DMA_QUEUE_SAMPLES = DMA_DESC_NUM * DMA_BUF_SIZE / 2;
 static constexpr int WRITE_TIMEOUT_MS = 200;      // a DAC write that takes longer than this means the DMA stalled
 static constexpr uint8_t DAC_MID = 128;           // DAC code for silence (half supply)
-static constexpr uint32_t DEFAULT_CLOCK_MIN_RATE = 19600;  // lowest DAC rate on the default 160 MHz clock
-static constexpr uint32_t MAX_UPSAMPLE = 3;                // 8 kHz -> 24 kHz
+// Output rate: upsample by the smallest whole factor that reaches this. The default clock cannot go
+// below 19.6 kHz; 40 kHz or more also moves more of the noise-shaped rounding error above hearing.
+static constexpr uint32_t MIN_OUTPUT_RATE = 40000;
+static constexpr uint32_t MAX_UPSAMPLE = 6;  // 8 kHz -> 48 kHz
 static constexpr uint32_t START_RETRY_MS = 1000;
 static constexpr uint32_t SLOW_START_MS = 2000;
 
@@ -49,11 +51,11 @@ void Esp32BuiltinDacSpeaker::dump_config() {
                 "  Pin: GPIO%d (DAC channel %u)\n"
                 "  Enable delay: %" PRIu32 " ms\n"
                 "  Buffer: %" PRIu32 " ms, timeout %" PRIu32 " ms\n"
-                "  Volume range: %.0f dB\n"
+                "  Volume: %.0f dB range, curve %.2f\n"
                 "  Clock: %s",
                 this->channel_ == 0 ? 25 : 26, this->channel_, this->enable_delay_ms_, this->buffer_duration_ms_,
-                this->timeout_ms_, this->volume_range_db_,
-                this->use_apll_ ? "audio PLL, stream rate" : "default, upsampled to 19.6 kHz or more");
+                this->timeout_ms_, this->volume_range_db_, this->volume_curve_,
+                this->use_apll_ ? "audio PLL" : "default");
   LOG_PIN("  Enable pin: ", this->enable_pin_);
 }
 
@@ -61,7 +63,9 @@ void Esp32BuiltinDacSpeaker::update_gain_() {
   int32_t g = 0;
   if (!this->is_silent_()) {
     const float v = std::min(this->volume_, 1.0f);
-    g = (int32_t) lroundf(32768.0f * powf(10.0f, (v - 1.0f) * this->volume_range_db_ / 20.0f));
+    // dB below full scale: volume_range x (1 - v) ^ volume_curve (curve 1 = even dB steps)
+    const float db = -this->volume_range_db_ * powf(1.0f - v, this->volume_curve_);
+    g = (int32_t) lroundf(32768.0f * powf(10.0f, db / 20.0f));
   }
   this->gain_q15_.store(g);
 }
@@ -185,12 +189,10 @@ void Esp32BuiltinDacSpeaker::run_task_() {
   const audio::AudioStreamInfo info = this->task_stream_info_;
   const uint8_t channels = info.get_channels();
   const uint32_t in_rate = info.get_sample_rate();
-  // Default clock: upsample by the smallest whole factor that reaches its minimum rate
+  // Upsample by the smallest whole factor that reaches MIN_OUTPUT_RATE (16 kHz -> 48 kHz)
   uint32_t factor = 1;
-  if (!this->use_apll_) {
-    while (in_rate * factor < DEFAULT_CLOCK_MIN_RATE && factor < MAX_UPSAMPLE)
-      factor++;
-  }
+  while (in_rate * factor < MIN_OUTPUT_RATE && factor < MAX_UPSAMPLE)
+    factor++;
   const uint32_t out_rate = in_rate * factor;
 
   // Buffers first: if memory is short, fail before touching the DAC
@@ -274,7 +276,11 @@ void Esp32BuiltinDacSpeaker::run_task_() {
     this->ring_buffer_ = rb;
     this->task_state_.store(TASK_RUNNING);
 
-    int32_t err_acc = 0;  // noise-shaping error carried to the next output sample
+    // First-order noise shaping: each sample's rounding error is carried into the next, which pushes the
+    // error towards half the output rate (24 kHz). Measured (simulation, A-weighted, after a 3.4 kHz
+    // filter): 4-5 dB less audible error than the same at 32 kHz; second-order shaping gained nothing,
+    // because at low levels the error is distortion tied to the tone, not white noise.
+    int32_t err_acc = 0;
     int32_t prev = 0;     // last input sample, the start of the next interpolation
     uint32_t last_audio = millis();
     const size_t frame_bytes = info.frames_to_bytes(1);

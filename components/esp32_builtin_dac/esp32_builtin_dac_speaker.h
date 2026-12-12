@@ -24,12 +24,15 @@ namespace esphome::esp32_builtin_dac {
 ///
 /// - 16-bit PCM in, mono or stereo (mixed down), 8-48 kHz.
 /// - Clock: the default 160 MHz clock, which cannot run the DAC below 19.6 kHz, so
-///   slower audio is upsampled by a whole factor (16 kHz -> 32 kHz) with linear
-///   interpolation. Or the audio PLL at the stream's own rate (clock_source: apll).
-/// - Software volume: 0..1 maps to -volume_range..0 dB (0 = silent).
-/// - 16-bit to 8-bit with first-order noise shaping: the rounding error is pushed
-///   towards high frequencies, where a board's output filter removes it. This keeps
-///   quiet sounds cleaner than plain rounding on only 256 levels.
+///   audio is upsampled by a whole factor to 40 kHz or more (16 kHz -> 48 kHz) with
+///   linear interpolation. Or the audio PLL (clock_source: apll), same output rate.
+/// - Software volume: v in 0..1 is volume_range x (1 - v) ^ volume_curve dB below
+///   full scale (0 = silent). Curve 1 gives even dB steps; above 1 the steps grow
+///   towards the quiet end.
+/// - 16-bit to 8-bit with first-order noise shaping at 40 kHz or more: the rounding
+///   error is pushed towards high frequencies, where a board's output filter also
+///   removes it. Quiet sounds stay cleaner than plain rounding on only 256 levels,
+///   though 8 bits remain audibly grainy at low volume.
 /// - Optional amplifier enable pin: on after the DAC has settled at mid-level, off
 ///   before the DAC stops, so neither edge reaches the speaker as a click.
 class Esp32BuiltinDacSpeaker : public speaker::Speaker, public Component {
@@ -45,6 +48,7 @@ class Esp32BuiltinDacSpeaker : public speaker::Speaker, public Component {
   void set_buffer_duration(uint32_t ms) { this->buffer_duration_ms_ = ms; }
   void set_timeout(uint32_t ms) { this->timeout_ms_ = ms; }
   void set_volume_range(float db) { this->volume_range_db_ = db; }
+  void set_volume_curve(float curve) { this->volume_curve_ = curve; }
   void set_use_apll(bool use_apll) { this->use_apll_ = use_apll; }
 
   size_t play(const uint8_t *data, size_t length, TickType_t ticks_to_wait) override;
@@ -83,6 +87,7 @@ class Esp32BuiltinDacSpeaker : public speaker::Speaker, public Component {
   uint32_t buffer_duration_ms_{250};
   uint32_t timeout_ms_{500};
   float volume_range_db_{36.0f};
+  float volume_curve_{1.0f};
 };
 
 }  // namespace esphome::esp32_builtin_dac

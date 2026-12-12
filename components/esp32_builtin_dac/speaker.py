@@ -29,6 +29,7 @@ CONF_BUFFER_DURATION = "buffer_duration"
 CONF_CLOCK_SOURCE = "clock_source"
 CONF_ENABLE_DELAY = "enable_delay"
 CONF_VOLUME_RANGE = "volume_range"
+CONF_VOLUME_CURVE = "volume_curve"
 
 esp32_builtin_dac_ns = cg.esphome_ns.namespace("esp32_builtin_dac")
 Esp32BuiltinDacSpeaker = esp32_builtin_dac_ns.class_(
@@ -73,6 +74,8 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_BUFFER_DURATION, default="250ms"): cv.positive_time_period_milliseconds,
             cv.Optional(CONF_TIMEOUT, default="500ms"): cv.positive_time_period_milliseconds,
             cv.Optional(CONF_VOLUME_RANGE, default=36.0): cv.float_range(min=6.0, max=48.0),
+            # dB below full scale = volume_range x (1 - volume) ^ volume_curve; 1 = even dB steps
+            cv.Optional(CONF_VOLUME_CURVE, default=1.0): cv.float_range(min=0.5, max=3.0),
             # default: the 160 MHz clock Espressif's DAC audio example uses (minimum 19.6 kHz, so
             # slower audio is upsampled); apll: the audio PLL at the stream's own rate
             cv.Optional(CONF_CLOCK_SOURCE, default="default"): cv.one_of("default", "apll", lower=True),
@@ -96,4 +99,5 @@ async def to_code(config):
     cg.add(var.set_buffer_duration(config[CONF_BUFFER_DURATION].total_milliseconds))
     cg.add(var.set_timeout(config[CONF_TIMEOUT].total_milliseconds))
     cg.add(var.set_volume_range(config[CONF_VOLUME_RANGE]))
+    cg.add(var.set_volume_curve(config[CONF_VOLUME_CURVE]))
     cg.add(var.set_use_apll(config[CONF_CLOCK_SOURCE] == "apll"))

@@ -16,18 +16,22 @@ Made for a bedside clock on the E32R28T. Builds with ESPHome 2026.10.2 (ESP-IDF
 
 ## Versions
 
+- **1.0.2:** output at 40 kHz or more (16 kHz audio upsampled 3x to 48 kHz): about
+  4-5 dB less audible grain than 1.0.1 (simulated, A-weighted, behind the E32R28T's
+  3.4 kHz filter; second-order noise shaping was tried and gained nothing). New
+  `volume_curve` option.
 - **1.0.1:** default clock with upsampling instead of the audio PLL; timeouts on
   every DAC write; the DMA queue never runs dry; log lines at each step (DAC on,
   amplifier on, DAC off and why); no deprecated ESPHome calls (builds warning-free
-  on 2026.11). Meant to fix 1.0.0 hanging after the first sound on an E32R28T
-  (hardware test pending).
+  on 2026.11). Fixes 1.0.0 hanging after the first sound (confirmed on an
+  E32R28T).
 - **1.0.0:** first release.
 
 ## Use
 
 ```yaml
 external_components:
-  - source: github://hartman8227/esphome-esp32-dac-speaker@v1.0.1
+  - source: github://hartman8227/esphome-esp32-dac-speaker@v1.0.2
 
 speaker:
   - platform: esp32_builtin_dac
@@ -50,8 +54,9 @@ Options:
 | `enable_delay` | `120ms` | Silence after enabling the amplifier before audio starts (FM8002E wakes in 100 ms) |
 | `buffer_duration` | `250ms` | Ring buffer between the audio source and the DAC |
 | `timeout` | `500ms` | Stop (and switch the amplifier off) after this long without audio |
-| `volume_range` | `36` | dB covered by the volume control (0..1 maps to -range..0 dB; 0 = silent) |
-| `clock_source` | `default` | `default`: the 160 MHz clock (as in Espressif's DAC audio example). It cannot run the DAC below 19.6 kHz, so slower audio is upsampled by a whole factor (16 kHz to 32 kHz) with linear interpolation. `apll`: the audio PLL, at the stream's own rate |
+| `volume_range` | `36` | dB covered by the volume control (0 = silent) |
+| `volume_curve` | `1.0` | Shape: volume v sits `volume_range x (1 - v) ^ volume_curve` dB below full scale. 1 gives even dB steps; above 1 the steps grow towards the quiet end and shrink at the top (the E32R28T clock uses range 40, curve 1.3) |
+| `clock_source` | `default` | `default`: the 160 MHz clock (as in Espressif's DAC audio example; it cannot run the DAC below 19.6 kHz). `apll`: the audio PLL. Either way audio is upsampled by a whole factor to 40 kHz or more (16 kHz to 48 kHz) with linear interpolation |
 
 ## How it works
 
@@ -61,10 +66,11 @@ Options:
 - Every DAC write has a 200 ms timeout. If the output stalls, the speaker logs an
   error, stops, and tries again on the next sound a second later instead of hanging.
 - Volume is applied in software. 16 bits are reduced to the DAC's 8 with
-  first-order noise shaping: the rounding error is pushed towards high frequencies,
-  where a board's output filter removes it, so quiet sounds stay cleaner than with
-  plain rounding on 256 levels.
-- The DMA queue is kept short (32 ms at 32 kHz) so the amplifier can switch off
+  first-order noise shaping at 40 kHz or more: the rounding error is pushed towards
+  high frequencies, where a board's output filter removes it. Quiet sounds stay
+  cleaner than with plain rounding on 256 levels, but 8 bits remain audibly grainy at
+  low volume.
+- The DMA queue is kept short (21 ms at 48 kHz) so the amplifier can switch off
   soon after a sound ends, and always full, because the driver waits in a busy loop
   without a timeout when it runs dry.
 
