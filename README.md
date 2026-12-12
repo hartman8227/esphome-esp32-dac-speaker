@@ -1,4 +1,4 @@
-# internal_dac: ESP32 built-in DAC speaker for ESPHome
+# esp32_builtin_dac: ESP32 built-in DAC speaker for ESPHome
 
 An ESPHome [external component](https://esphome.io/components/external_components/)
 that makes the original ESP32's built-in 8-bit DAC (GPIO25 or GPIO26) usable as an
@@ -18,10 +18,10 @@ Made for a bedside clock on the E32R28T. Builds with ESPHome 2026.10.2 (ESP-IDF
 
 ```yaml
 external_components:
-  - source: github://hartman8227/esphome-internal-dac@v1.0.0
+  - source: github://hartman8227/esphome-esp32-dac-speaker@v1.0.0
 
 speaker:
-  - platform: internal_dac
+  - platform: esp32_builtin_dac
     id: dac_speaker
     pin: GPIO26              # GPIO25 or GPIO26
     enable_pin:              # optional: the amplifier's enable / shutdown pin
@@ -60,4 +60,9 @@ Limits: 8-bit audio. On boards with a low-pass filter in front of the amplifier
 (about 4 kHz on the E32R28T), music sounds like a small AM radio; speech, chimes
 and alarms sound fine.
 
-Only for the original ESP32 (the ESP32-S2's DAC is not handled), ESP-IDF framework.
+## Which chips
+
+Only the original ESP32, with the ESP-IDF framework. Of the ESP32 family only the
+ESP32 and the ESP32-S2 have a built-in DAC; the S2 (DAC on GPIO17 / GPIO18) is not
+handled, and the S3, C3, C6, H2 and P4 have none. The build stops with a clear
+message on any other chip.

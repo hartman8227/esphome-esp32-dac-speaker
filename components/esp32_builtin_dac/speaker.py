@@ -6,7 +6,7 @@ plays to a speaker (rtttl, the speaker media player, announcements) can use
 boards whose amplifier hangs off the DAC, such as the E32R28T / "CYD" boards.
 
     speaker:
-      - platform: internal_dac
+      - platform: esp32_builtin_dac
         id: dac_speaker
         pin: GPIO26
         enable_pin: {number: GPIO4, inverted: true}   # amplifier shutdown pin
@@ -15,6 +15,7 @@ boards whose amplifier hangs off the DAC, such as the E32R28T / "CYD" boards.
 from esphome import pins
 import esphome.codegen as cg
 from esphome.components import audio, esp32, speaker
+from esphome.components.esp32.const import VARIANT_ESP32
 import esphome.config_validation as cv
 from esphome.const import CONF_ENABLE_PIN, CONF_ID, CONF_PIN, CONF_TIMEOUT
 
@@ -25,9 +26,9 @@ CONF_BUFFER_DURATION = "buffer_duration"
 CONF_ENABLE_DELAY = "enable_delay"
 CONF_VOLUME_RANGE = "volume_range"
 
-internal_dac_ns = cg.esphome_ns.namespace("internal_dac")
-InternalDacSpeaker = internal_dac_ns.class_(
-    "InternalDacSpeaker", cg.Component, speaker.Speaker
+esp32_builtin_dac_ns = cg.esphome_ns.namespace("esp32_builtin_dac")
+Esp32BuiltinDacSpeaker = esp32_builtin_dac_ns.class_(
+    "Esp32BuiltinDacSpeaker", cg.Component, speaker.Speaker
 )
 
 
@@ -52,9 +53,16 @@ def _set_stream_limits(config):
 
 
 CONFIG_SCHEMA = cv.All(
+    # Chip first, so a wrong chip gets this message rather than a pin error.
+    # Only the original ESP32 and the ESP32-S2 have a built-in DAC; the S2 is not supported here.
+    cv.only_on_esp32,
+    esp32.only_on_variant(
+        supported=[VARIANT_ESP32],
+        msg_prefix="The esp32_builtin_dac speaker (it drives the original ESP32's DAC)",
+    ),
     speaker.SPEAKER_SCHEMA.extend(
         {
-            cv.GenerateID(): cv.declare_id(InternalDacSpeaker),
+            cv.GenerateID(): cv.declare_id(Esp32BuiltinDacSpeaker),
             cv.Optional(CONF_PIN, default="GPIO26"): _validate_dac_pin,
             cv.Optional(CONF_ENABLE_PIN): pins.gpio_output_pin_schema,
             cv.Optional(CONF_ENABLE_DELAY, default="120ms"): cv.positive_time_period_milliseconds,
@@ -63,7 +71,6 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_VOLUME_RANGE, default=36.0): cv.float_range(min=6.0, max=48.0),
         }
     ).extend(cv.COMPONENT_SCHEMA),
-    cv.only_on_esp32,
     _set_stream_limits,
 )
 

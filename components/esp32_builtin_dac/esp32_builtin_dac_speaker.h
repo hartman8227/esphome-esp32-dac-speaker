@@ -14,7 +14,7 @@
 #include "esphome/core/component.h"
 #include "esphome/core/gpio.h"
 
-namespace esphome::internal_dac {
+namespace esphome::esp32_builtin_dac {
 
 /// Speaker on the original ESP32's built-in 8-bit DAC, through ESP-IDF's DAC
 /// continuous-mode driver (DMA, clocked by the audio PLL so rates down to 8 kHz work).
@@ -26,7 +26,7 @@ namespace esphome::internal_dac {
 ///   quiet sounds cleaner than plain rounding on only 256 levels.
 /// - Optional amplifier enable pin: on after the DAC has settled at mid-level, off
 ///   before the DAC stops, so neither edge reaches the speaker as a click.
-class InternalDacSpeaker : public speaker::Speaker, public Component {
+class Esp32BuiltinDacSpeaker : public speaker::Speaker, public Component {
  public:
   float get_setup_priority() const override { return setup_priority::PROCESSOR; }
   void setup() override;
@@ -74,6 +74,6 @@ class InternalDacSpeaker : public speaker::Speaker, public Component {
   float volume_range_db_{36.0f};
 };
 
-}  // namespace esphome::internal_dac
+}  // namespace esphome::esp32_builtin_dac
 
 #endif  // USE_ESP32

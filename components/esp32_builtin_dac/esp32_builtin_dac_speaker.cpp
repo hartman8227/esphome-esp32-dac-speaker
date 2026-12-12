@@ -1,4 +1,4 @@
-#include "internal_dac_speaker.h"
+#include "esp32_builtin_dac_speaker.h"
 
 #ifdef USE_ESP32
 
@@ -11,9 +11,9 @@
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
 
-namespace esphome::internal_dac {
+namespace esphome::esp32_builtin_dac {
 
-static const char *const TAG = "internal_dac";
+static const char *const TAG = "esp32_builtin_dac";
 
 static constexpr uint32_t TASK_STACK_SIZE = 3072;
 static constexpr UBaseType_t TASK_PRIORITY = 19;  // same as the i2s_audio speaker task
@@ -25,7 +25,7 @@ static constexpr size_t DMA_BUF_SIZE = 512;
 static constexpr uint32_t DMA_QUEUE_SAMPLES = DMA_DESC_NUM * DMA_BUF_SIZE / 2;
 static constexpr uint8_t DAC_MID = 128;           // DAC code for silence (half supply)
 
-void InternalDacSpeaker::setup() {
+void Esp32BuiltinDacSpeaker::setup() {
   if (this->enable_pin_ != nullptr) {
     this->enable_pin_->setup();
     this->enable_pin_->digital_write(false);  // amplifier off
@@ -33,9 +33,9 @@ void InternalDacSpeaker::setup() {
   this->update_gain_();
 }
 
-void InternalDacSpeaker::dump_config() {
+void Esp32BuiltinDacSpeaker::dump_config() {
   ESP_LOGCONFIG(TAG,
-                "Internal DAC speaker:\n"
+                "ESP32 built-in DAC speaker:\n"
                 "  Pin: GPIO%d (DAC channel %u)\n"
                 "  Enable delay: %" PRIu32 " ms\n"
                 "  Buffer: %" PRIu32 " ms, timeout %" PRIu32 " ms\n"
@@ -45,7 +45,7 @@ void InternalDacSpeaker::dump_config() {
   LOG_PIN("  Enable pin: ", this->enable_pin_);
 }
 
-void InternalDacSpeaker::update_gain_() {
+void Esp32BuiltinDacSpeaker::update_gain_() {
   int32_t g = 0;
   if (!this->is_silent_()) {
     const float v = std::min(this->volume_, 1.0f);
@@ -54,17 +54,17 @@ void InternalDacSpeaker::update_gain_() {
   this->gain_q15_.store(g);
 }
 
-void InternalDacSpeaker::set_volume(float volume) {
+void Esp32BuiltinDacSpeaker::set_volume(float volume) {
   speaker::Speaker::set_volume(volume);
   this->update_gain_();
 }
 
-void InternalDacSpeaker::set_mute_state(bool mute_state) {
+void Esp32BuiltinDacSpeaker::set_mute_state(bool mute_state) {
   speaker::Speaker::set_mute_state(mute_state);
   this->update_gain_();
 }
 
-void InternalDacSpeaker::start() {
+void Esp32BuiltinDacSpeaker::start() {
   if (this->is_failed())
     return;
   if (this->state_ == speaker::STATE_STARTING || this->state_ == speaker::STATE_RUNNING)
@@ -72,9 +72,9 @@ void InternalDacSpeaker::start() {
   this->command_.store(CMD_START);
 }
 
-void InternalDacSpeaker::stop() { this->command_.store(CMD_STOP); }
+void Esp32BuiltinDacSpeaker::stop() { this->command_.store(CMD_STOP); }
 
-void InternalDacSpeaker::finish() {
+void Esp32BuiltinDacSpeaker::finish() {
   // A finish only means something to a run that is starting or playing
   if (this->state_ == speaker::STATE_STARTING || this->state_ == speaker::STATE_RUNNING ||
       this->command_.load() == CMD_START) {
@@ -82,12 +82,12 @@ void InternalDacSpeaker::finish() {
   }
 }
 
-bool InternalDacSpeaker::has_buffered_data() const {
+bool Esp32BuiltinDacSpeaker::has_buffered_data() const {
   auto rb = this->ring_buffer_.lock();
   return rb != nullptr && rb->available() > 0;
 }
 
-size_t InternalDacSpeaker::play(const uint8_t *data, size_t length, TickType_t ticks_to_wait) {
+size_t Esp32BuiltinDacSpeaker::play(const uint8_t *data, size_t length, TickType_t ticks_to_wait) {
   if (this->is_failed())
     return 0;
   if (this->state_ != speaker::STATE_RUNNING && this->state_ != speaker::STATE_STARTING)
@@ -102,7 +102,7 @@ size_t InternalDacSpeaker::play(const uint8_t *data, size_t length, TickType_t t
   return rb->write_without_replacement((void *) data, length, ticks_to_wait);
 }
 
-void InternalDacSpeaker::loop() {
+void Esp32BuiltinDacSpeaker::loop() {
   const uint8_t ts = this->task_state_.load();
 
   if (ts == TASK_RUNNING && this->state_ == speaker::STATE_STARTING) {
@@ -145,7 +145,7 @@ void InternalDacSpeaker::loop() {
       this->task_stream_info_ = info;
       this->task_state_.store(TASK_STARTING);
       this->state_ = speaker::STATE_STARTING;
-      if (xTaskCreate(InternalDacSpeaker::task_entry_, "dac_speaker", TASK_STACK_SIZE, this, TASK_PRIORITY,
+      if (xTaskCreate(Esp32BuiltinDacSpeaker::task_entry_, "builtin_dac", TASK_STACK_SIZE, this, TASK_PRIORITY,
                       &this->task_handle_) != pdPASS) {
         ESP_LOGE(TAG, "Could not create the speaker task");
         this->task_handle_ = nullptr;
@@ -157,12 +157,12 @@ void InternalDacSpeaker::loop() {
   }
 }
 
-void InternalDacSpeaker::task_entry_(void *params) {
-  static_cast<InternalDacSpeaker *>(params)->run_task_();
+void Esp32BuiltinDacSpeaker::task_entry_(void *params) {
+  static_cast<Esp32BuiltinDacSpeaker *>(params)->run_task_();
   vTaskDelete(nullptr);
 }
 
-void InternalDacSpeaker::run_task_() {
+void Esp32BuiltinDacSpeaker::run_task_() {
   const audio::AudioStreamInfo info = this->task_stream_info_;
   const uint8_t channels = info.get_channels();
 
@@ -280,6 +280,6 @@ void InternalDacSpeaker::run_task_() {
   this->task_state_.store(TASK_DONE);
 }
 
-}  // namespace esphome::internal_dac
+}  // namespace esphome::esp32_builtin_dac
 
 #endif  // USE_ESP32
