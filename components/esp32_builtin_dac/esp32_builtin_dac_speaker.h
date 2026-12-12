@@ -20,9 +20,12 @@
 namespace esphome::esp32_builtin_dac {
 
 /// Speaker on the original ESP32's built-in 8-bit DAC, through ESP-IDF's DAC
-/// continuous-mode driver (DMA, clocked by the audio PLL so rates down to 8 kHz work).
+/// continuous-mode driver (DMA).
 ///
 /// - 16-bit PCM in, mono or stereo (mixed down), 8-48 kHz.
+/// - Clock: the default 160 MHz clock, which cannot run the DAC below 19.6 kHz, so
+///   slower audio is upsampled by a whole factor (16 kHz -> 32 kHz) with linear
+///   interpolation. Or the audio PLL at the stream's own rate (clock_source: apll).
 /// - Software volume: 0..1 maps to -volume_range..0 dB (0 = silent).
 /// - 16-bit to 8-bit with first-order noise shaping: the rounding error is pushed
 ///   towards high frequencies, where a board's output filter removes it. This keeps
@@ -42,6 +45,7 @@ class Esp32BuiltinDacSpeaker : public speaker::Speaker, public Component {
   void set_buffer_duration(uint32_t ms) { this->buffer_duration_ms_ = ms; }
   void set_timeout(uint32_t ms) { this->timeout_ms_ = ms; }
   void set_volume_range(float db) { this->volume_range_db_ = db; }
+  void set_use_apll(bool use_apll) { this->use_apll_ = use_apll; }
 
   size_t play(const uint8_t *data, size_t length, TickType_t ticks_to_wait) override;
   size_t play(const uint8_t *data, size_t length) override { return this->play(data, length, 0); }
@@ -68,6 +72,10 @@ class Esp32BuiltinDacSpeaker : public speaker::Speaker, public Component {
   TaskHandle_t task_handle_{nullptr};
   std::weak_ptr<ring_buffer::RingBuffer> ring_buffer_;
   audio::AudioStreamInfo task_stream_info_;  // format of the run in progress
+  uint32_t starting_since_{0};               // millis() when the current start began
+  uint32_t retry_after_{0};                  // after a failed start: no new start before this millis()
+  bool warned_slow_start_{false};
+  bool use_apll_{false};
 
   GPIOPin *enable_pin_{nullptr};
   uint8_t channel_{1};

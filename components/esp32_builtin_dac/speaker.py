@@ -26,6 +26,7 @@ AUTO_LOAD = ["audio", "ring_buffer"]
 DEPENDENCIES = ["esp32"]
 
 CONF_BUFFER_DURATION = "buffer_duration"
+CONF_CLOCK_SOURCE = "clock_source"
 CONF_ENABLE_DELAY = "enable_delay"
 CONF_VOLUME_RANGE = "volume_range"
 
@@ -72,6 +73,9 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_BUFFER_DURATION, default="250ms"): cv.positive_time_period_milliseconds,
             cv.Optional(CONF_TIMEOUT, default="500ms"): cv.positive_time_period_milliseconds,
             cv.Optional(CONF_VOLUME_RANGE, default=36.0): cv.float_range(min=6.0, max=48.0),
+            # default: the 160 MHz clock Espressif's DAC audio example uses (minimum 19.6 kHz, so
+            # slower audio is upsampled); apll: the audio PLL at the stream's own rate
+            cv.Optional(CONF_CLOCK_SOURCE, default="default"): cv.one_of("default", "apll", lower=True),
         }
     ).extend(cv.COMPONENT_SCHEMA),
     _set_stream_limits,
@@ -92,3 +96,4 @@ async def to_code(config):
     cg.add(var.set_buffer_duration(config[CONF_BUFFER_DURATION].total_milliseconds))
     cg.add(var.set_timeout(config[CONF_TIMEOUT].total_milliseconds))
     cg.add(var.set_volume_range(config[CONF_VOLUME_RANGE]))
+    cg.add(var.set_use_apll(config[CONF_CLOCK_SOURCE] == "apll"))

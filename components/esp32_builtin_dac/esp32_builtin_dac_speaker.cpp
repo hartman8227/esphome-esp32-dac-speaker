@@ -18,15 +18,22 @@ namespace esphome::esp32_builtin_dac {
 
 static const char *const TAG = "esp32_builtin_dac";
 
-static constexpr uint32_t TASK_STACK_SIZE = 3072;
+static constexpr uint32_t TASK_STACK_SIZE = 4096;
 static constexpr UBaseType_t TASK_PRIORITY = 19;  // same as the i2s_audio speaker task
 static constexpr size_t CHUNK_FRAMES = 256;       // frames converted per DAC write (16 ms at 16 kHz)
-// DMA queue: 4 x 512 bytes = 1024 samples (the ESP32 puts each 8-bit sample in a 16-bit slot), 64 ms at
-// 16 kHz. Kept short because whatever is queued still has to play out before the amplifier may switch off.
+// DMA queue: 4 x 512 bytes = 1024 samples (the ESP32 puts each 8-bit sample in a 16-bit slot), 32 ms at
+// 32 kHz. Kept short because whatever is queued still has to play out before the amplifier may switch off.
+// The task keeps it full at all times: when the driver finds it empty it waits for the DMA in a busy loop
+// with no timeout.
 static constexpr size_t DMA_DESC_NUM = 4;
 static constexpr size_t DMA_BUF_SIZE = 512;
 static constexpr uint32_t DMA_QUEUE_SAMPLES = DMA_DESC_NUM * DMA_BUF_SIZE / 2;
+static constexpr int WRITE_TIMEOUT_MS = 200;      // a DAC write that takes longer than this means the DMA stalled
 static constexpr uint8_t DAC_MID = 128;           // DAC code for silence (half supply)
+static constexpr uint32_t DEFAULT_CLOCK_MIN_RATE = 19600;  // lowest DAC rate on the default 160 MHz clock
+static constexpr uint32_t MAX_UPSAMPLE = 3;                // 8 kHz -> 24 kHz
+static constexpr uint32_t START_RETRY_MS = 1000;
+static constexpr uint32_t SLOW_START_MS = 2000;
 
 void Esp32BuiltinDacSpeaker::setup() {
   if (this->enable_pin_ != nullptr) {
@@ -42,9 +49,11 @@ void Esp32BuiltinDacSpeaker::dump_config() {
                 "  Pin: GPIO%d (DAC channel %u)\n"
                 "  Enable delay: %" PRIu32 " ms\n"
                 "  Buffer: %" PRIu32 " ms, timeout %" PRIu32 " ms\n"
-                "  Volume range: %.0f dB",
+                "  Volume range: %.0f dB\n"
+                "  Clock: %s",
                 this->channel_ == 0 ? 25 : 26, this->channel_, this->enable_delay_ms_, this->buffer_duration_ms_,
-                this->timeout_ms_, this->volume_range_db_);
+                this->timeout_ms_, this->volume_range_db_,
+                this->use_apll_ ? "audio PLL, stream rate" : "default, upsampled to 19.6 kHz or more");
   LOG_PIN("  Enable pin: ", this->enable_pin_);
 }
 
@@ -110,16 +119,21 @@ void Esp32BuiltinDacSpeaker::loop() {
 
   if (ts == TASK_RUNNING && this->state_ == speaker::STATE_STARTING) {
     this->state_ = speaker::STATE_RUNNING;
-    ESP_LOGD(TAG, "Playing");
+    ESP_LOGD(TAG, "Running");
+  }
+  if (this->state_ == speaker::STATE_STARTING && !this->warned_slow_start_ &&
+      millis() - this->starting_since_ > SLOW_START_MS) {
+    this->warned_slow_start_ = true;
+    ESP_LOGW(TAG, "Still starting after %" PRIu32 " ms", SLOW_START_MS);
   }
   if (ts == TASK_DONE || ts == TASK_FAILED) {
-    // the task has deleted itself; it only reports, so nothing else to release here
+    // the task has ended; it frees its own resources
     this->task_handle_ = nullptr;
     this->task_state_.store(TASK_IDLE);
     this->state_ = speaker::STATE_STOPPED;
     if (ts == TASK_FAILED) {
-      ESP_LOGE(TAG, "Could not start the DAC (see the log line above)");
-      this->status_momentary_error("dac", 1000);
+      this->retry_after_ = millis() + START_RETRY_MS;
+      ESP_LOGE(TAG, "Speaker failed (see the error above); next try in %" PRIu32 " ms", START_RETRY_MS);
     } else {
       ESP_LOGD(TAG, "Stopped");
     }
@@ -136,7 +150,7 @@ void Esp32BuiltinDacSpeaker::loop() {
     uint8_t cmd = this->command_.load();
     if (cmd == CMD_STOP || cmd == CMD_FINISH) {
       this->command_.compare_exchange_strong(cmd, CMD_NONE);  // nothing to stop
-    } else if (cmd == CMD_START && !this->status_has_error()) {
+    } else if (cmd == CMD_START && (int32_t) (millis() - this->retry_after_) >= 0) {
       const auto &info = this->audio_stream_info_;
       if (info.get_bits_per_sample() != 16 || info.get_channels() < 1 || info.get_channels() > 2) {
         ESP_LOGE(TAG, "Unsupported audio: %u bits, %u channels (needs 16-bit mono or stereo)",
@@ -148,13 +162,15 @@ void Esp32BuiltinDacSpeaker::loop() {
       this->task_stream_info_ = info;
       this->task_state_.store(TASK_STARTING);
       this->state_ = speaker::STATE_STARTING;
+      this->starting_since_ = millis();
+      this->warned_slow_start_ = false;
       if (xTaskCreate(Esp32BuiltinDacSpeaker::task_entry_, "builtin_dac", TASK_STACK_SIZE, this, TASK_PRIORITY,
                       &this->task_handle_) != pdPASS) {
         ESP_LOGE(TAG, "Could not create the speaker task");
         this->task_handle_ = nullptr;
         this->task_state_.store(TASK_IDLE);
         this->state_ = speaker::STATE_STOPPED;
-        this->status_momentary_error("task", 1000);
+        this->retry_after_ = millis() + START_RETRY_MS;
       }
     }
   }
@@ -168,13 +184,21 @@ void Esp32BuiltinDacSpeaker::task_entry_(void *params) {
 void Esp32BuiltinDacSpeaker::run_task_() {
   const audio::AudioStreamInfo info = this->task_stream_info_;
   const uint8_t channels = info.get_channels();
+  const uint32_t in_rate = info.get_sample_rate();
+  // Default clock: upsample by the smallest whole factor that reaches its minimum rate
+  uint32_t factor = 1;
+  if (!this->use_apll_) {
+    while (in_rate * factor < DEFAULT_CLOCK_MIN_RATE && factor < MAX_UPSAMPLE)
+      factor++;
+  }
+  const uint32_t out_rate = in_rate * factor;
 
-  // Ring buffer first: if memory is short, fail before touching the DAC
+  // Buffers first: if memory is short, fail before touching the DAC
   std::shared_ptr<ring_buffer::RingBuffer> rb =
       ring_buffer::RingBuffer::create(info.ms_to_bytes(this->buffer_duration_ms_),
                                       ring_buffer::RingBuffer::MemoryPreference::INTERNAL_FIRST);
   int16_t *in = new (std::nothrow) int16_t[CHUNK_FRAMES * channels];
-  uint8_t *out = new (std::nothrow) uint8_t[CHUNK_FRAMES];
+  uint8_t *out = new (std::nothrow) uint8_t[CHUNK_FRAMES * factor];
   if (rb == nullptr || in == nullptr || out == nullptr) {
     ESP_LOGE(TAG, "Not enough memory for the audio buffers");
     delete[] in;
@@ -187,10 +211,9 @@ void Esp32BuiltinDacSpeaker::run_task_() {
   cfg.chan_mask = this->channel_ == 0 ? DAC_CHANNEL_MASK_CH0 : DAC_CHANNEL_MASK_CH1;
   cfg.desc_num = DMA_DESC_NUM;
   cfg.buf_size = DMA_BUF_SIZE;
-  cfg.freq_hz = info.get_sample_rate();
+  cfg.freq_hz = out_rate;
   cfg.offset = 0;
-  // The default clock (PLL_D2) cannot go below 19.6 kHz on the ESP32; the audio PLL can.
-  cfg.clk_src = DAC_DIGI_CLK_SRC_APLL;
+  cfg.clk_src = this->use_apll_ ? DAC_DIGI_CLK_SRC_APLL : DAC_DIGI_CLK_SRC_DEFAULT;
   cfg.chan_mode = DAC_CHANNEL_MODE_SIMUL;
 
   dac_continuous_handle_t dac = nullptr;
@@ -203,84 +226,129 @@ void Esp32BuiltinDacSpeaker::run_task_() {
     }
   }
   if (err != ESP_OK) {
-    ESP_LOGE(TAG, "DAC start failed: %s", esp_err_to_name(err));
+    ESP_LOGE(TAG, "DAC start failed at %" PRIu32 " Hz (%s clock): %s", out_rate,
+             this->use_apll_ ? "audio PLL" : "default", esp_err_to_name(err));
     delete[] in;
     delete[] out;
     this->task_state_.store(TASK_FAILED);
     return;
   }
+  ESP_LOGD(TAG, "DAC on: %" PRIu32 " Hz in, %" PRIu32 " Hz out (%s clock)", in_rate, out_rate,
+           this->use_apll_ ? "audio PLL" : "default");
 
-  auto write_silence = [&](uint32_t ms) {
-    std::fill(out, out + CHUNK_FRAMES, DAC_MID);
-    uint32_t frames = info.ms_to_frames(ms);
-    while (frames > 0) {
-      const size_t n = std::min<size_t>(frames, CHUNK_FRAMES);
-      dac_continuous_write(dac, out, n, nullptr, -1);
-      frames -= n;
+  bool stalled = false;
+  // Every write has a timeout: if the DMA stops taking data, give up instead of hanging
+  auto write_out = [&](size_t n) -> bool {
+    size_t loaded = 0;
+    const esp_err_t e = dac_continuous_write(dac, out, n, &loaded, WRITE_TIMEOUT_MS);
+    if (e != ESP_OK) {
+      ESP_LOGE(TAG, "DAC output stalled (%s, %u of %u samples taken)", esp_err_to_name(e), (unsigned) loaded,
+               (unsigned) n);
+      stalled = true;
+      return false;
     }
+    return true;
+  };
+  auto write_silence = [&](uint32_t ms) -> bool {
+    std::fill(out, out + CHUNK_FRAMES * factor, DAC_MID);
+    uint32_t samples = out_rate * ms / 1000;
+    while (samples > 0) {
+      const size_t n = std::min<size_t>(samples, CHUNK_FRAMES * factor);
+      if (!write_out(n))
+        return false;
+      samples -= n;
+    }
+    return true;
   };
 
   // Settle the DAC at mid-level, then wake the amplifier (FM8002E: 100 ms) on silence
-  write_silence(this->enable_delay_ms_ / 2 + 10);
-  if (this->enable_pin_ != nullptr) {
+  bool ok = write_silence(this->enable_delay_ms_ / 2 + 10);
+  if (ok && this->enable_pin_ != nullptr) {
     this->enable_pin_->digital_write(true);
-    write_silence(this->enable_delay_ms_);
+    ESP_LOGD(TAG, "Amplifier on");
+    ok = write_silence(this->enable_delay_ms_);
   }
 
-  this->ring_buffer_ = rb;
-  this->task_state_.store(TASK_RUNNING);
+  const char *why = "stalled";
+  if (ok) {
+    this->ring_buffer_ = rb;
+    this->task_state_.store(TASK_RUNNING);
 
-  int32_t err_acc = 0;  // noise-shaping error carried to the next sample
-  uint32_t last_audio = millis();
-  const size_t frame_bytes = info.frames_to_bytes(1);
+    int32_t err_acc = 0;  // noise-shaping error carried to the next output sample
+    int32_t prev = 0;     // last input sample, the start of the next interpolation
+    uint32_t last_audio = millis();
+    const size_t frame_bytes = info.frames_to_bytes(1);
 
-  while (true) {
-    const uint8_t cmd = this->command_.load();
-    if (cmd == CMD_STOP)
-      break;
-
-    const size_t got = rb->read((void *) in, CHUNK_FRAMES * frame_bytes, pdMS_TO_TICKS(10));
-    const size_t frames = got / frame_bytes;
-    if (frames > 0) {
-      const int32_t g = this->gain_q15_.load();
-      for (size_t i = 0; i < frames; i++) {
-        int32_t s = (channels == 2) ? ((int32_t) in[2 * i] + in[2 * i + 1]) / 2 : in[i];
-        const int32_t u = ((s * g) >> 15) + err_acc;    // scaled sample plus the last rounding error
-        int32_t q = (u + 128) >> 8;                       // round to 8 bits
-        q = std::max<int32_t>(-128, std::min<int32_t>(127, q));
-        err_acc = std::max<int32_t>(-256, std::min<int32_t>(256, u - (q << 8)));
-        out[i] = (uint8_t) (q + DAC_MID);
+    while (true) {
+      const uint8_t cmd = this->command_.load();
+      if (cmd == CMD_STOP) {
+        why = "stop";
+        break;
       }
-      dac_continuous_write(dac, out, frames, nullptr, -1);
+      // Never wait here: the DAC write below paces the loop, and the DMA queue must not run dry
+      const size_t got = rb->read((void *) in, CHUNK_FRAMES * frame_bytes, 0);
+      const size_t frames = got / frame_bytes;
+      if (frames == 0) {
+        if (cmd == CMD_FINISH && rb->available() == 0) {
+          why = "finished";
+          break;
+        }
+        if (millis() - last_audio > this->timeout_ms_) {
+          why = "idle";
+          break;
+        }
+        // nothing to play yet: a short stretch of silence keeps the DMA busy
+        std::fill(out, out + CHUNK_FRAMES * factor, DAC_MID);
+        if (!write_out(CHUNK_FRAMES / 4 * factor))
+          break;
+        continue;
+      }
+      const int32_t g = this->gain_q15_.load();
+      size_t o = 0;
+      for (size_t i = 0; i < frames; i++) {
+        const int32_t s = (channels == 2) ? ((int32_t) in[2 * i] + in[2 * i + 1]) / 2 : in[i];
+        const int32_t cur = (s * g) >> 15;
+        for (uint32_t k = 1; k <= factor; k++) {
+          // linear interpolation from the previous sample (k = factor lands on this one)
+          const int32_t v = prev + (cur - prev) * (int32_t) k / (int32_t) factor;
+          const int32_t u = v + err_acc;   // plus the last rounding error (noise shaping)
+          int32_t q = (u + 128) >> 8;      // round to 8 bits
+          q = std::max<int32_t>(-128, std::min<int32_t>(127, q));
+          err_acc = std::max<int32_t>(-256, std::min<int32_t>(256, u - (q << 8)));
+          out[o++] = (uint8_t) (q + DAC_MID);
+        }
+        prev = cur;
+      }
+      if (!write_out(o))
+        break;
       this->audio_output_callback_(frames, esp_timer_get_time());
       last_audio = millis();
-    } else {
-      if (cmd == CMD_FINISH && rb->available() == 0)
-        break;
-      if (millis() - last_audio > this->timeout_ms_)
-        break;
-      write_silence(5);  // keep the DMA running so the output holds at mid-level
     }
   }
+  if (stalled)
+    why = "stalled";
+  this->ring_buffer_.reset();
 
   // Let the queued audio play out (a write returns once its data is queued, not played),
   // then amplifier off, then let the DAC go
-  this->ring_buffer_.reset();
-  write_silence(DMA_QUEUE_SAMPLES * 1000 / info.get_sample_rate() + 20);
+  if (!stalled)
+    write_silence(DMA_QUEUE_SAMPLES * 1000 / out_rate + 20);
   if (this->enable_pin_ != nullptr) {
     this->enable_pin_->digital_write(false);
-    write_silence(20);
+    if (!stalled)
+      write_silence(20);
   }
   dac_continuous_disable(dac);
   dac_continuous_del_channels(dac);
   rb.reset();
   delete[] in;
   delete[] out;
+  ESP_LOGD(TAG, "DAC off (%s)", why);
 
   uint8_t cmd = this->command_.load();
   if (cmd == CMD_STOP || cmd == CMD_FINISH)
     this->command_.compare_exchange_strong(cmd, CMD_NONE);
-  this->task_state_.store(TASK_DONE);
+  this->task_state_.store(stalled ? TASK_FAILED : TASK_DONE);
 }
 
 }  // namespace esphome::esp32_builtin_dac
