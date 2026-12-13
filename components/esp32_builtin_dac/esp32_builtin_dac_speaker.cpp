@@ -6,6 +6,7 @@
 #ifdef USE_ESP32
 
 #include <driver/dac_continuous.h>
+#include <esp_heap_caps.h>
 #include <esp_timer.h>
 
 #include <algorithm>
@@ -209,6 +210,17 @@ void Esp32BuiltinDacSpeaker::run_task_() {
   uint8_t *out = new (std::nothrow) uint8_t[out_cap];
   if (rb == nullptr || in == nullptr || out == nullptr) {
     ESP_LOGE(TAG, "Not enough memory for the audio buffers");
+    // DIAGNOSTIC (branch diag-memory): what was asked for and what was there
+    ESP_LOGE(TAG, "  ring %u B (%s), in %u B (%s), out %u B (%s); %u Hz, %u ch, %u bits",
+             (unsigned) info.ms_to_bytes(this->buffer_duration_ms_), rb == nullptr ? "FAILED" : "ok",
+             (unsigned) (CHUNK_FRAMES * channels * 2), in == nullptr ? "FAILED" : "ok", (unsigned) out_cap,
+             out == nullptr ? "FAILED" : "ok", (unsigned) in_rate, (unsigned) channels,
+             (unsigned) info.get_bits_per_sample());
+    ESP_LOGE(TAG, "  heap: internal free %u, largest %u; 8-bit free %u, largest %u",
+             (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+             (unsigned) heap_caps_get_free_size(MALLOC_CAP_8BIT),
+             (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
     delete[] in;
     delete[] out;
     this->task_state_.store(TASK_FAILED);
